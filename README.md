@@ -1,12 +1,13 @@
 # Attacker IP collection for IIS and RDS servers
 
-Three PowerShell scripts and one exclusion file turn the IIS logs of several web servers into a reviewed list of new attacker IPs. A person decides what goes on the block list. Nothing is pushed anywhere automatically, and no script holds a credential or needs internet access on the servers.
+Four PowerShell scripts and two optional exclusion files turn the IIS logs of several web servers into a reviewed list of new attacker IPs. A person decides what goes on the block list. Nothing is pushed anywhere automatically, and no script holds a credential or needs internet access on the servers.
 
 | File | Runs on | What it does |
 |---|---|---|
 | `Export-AttackerIps.ps1` | every IIS server | Finds exploit-style requests (ASP.NET WebAdmin, NemesIIS and similar markers). Writes `ips-<host>.csv` |
 | `Export-RdsIisBruteforce.ps1` | every RD Web Access / RD Gateway server | Finds RDS login attempts. Writes `rds-<host>.csv` |
 | `Merge-AttackerIps.ps1` | an admin workstation | Merges all CSVs, removes known-good and already-blocked IPs, writes the review files |
+| `Get-IpForensics.ps1` | an admin workstation, after the merge | Looks up country, AS number and network name of the candidates (optional) |
 | `never-block.txt` | next to the merge script | IPs and ranges that must never be proposed (known-good addresses) |
 
 ## How it works
@@ -108,6 +109,20 @@ Review in this order.
 **3. `range-suggestions.csv`**: when at least `-MinRangeIps` (default 5) candidates sit inside one /16, the smallest CIDR range that covers them is proposed, unless it exceeds `-MaxRangeAddresses` (default 8192, a /19). Ranges are suggestions only and are never written to `new-candidates.txt`. Columns include `successful_login_ips_inside` and `never_block_overlap`: a range with a value above 0 would also block an address that logged in successfully or that is on your exclusion list.
 
 **What is skipped before the comparison:** private addresses, `never-block.txt` entries, and anything already covered by the block list (single IPs and CIDR ranges). The console summary shows how many fall in each group.
+
+## Where do the candidates come from: `Get-IpForensics.ps1`
+
+After a merge, `Get-IpForensics.ps1` adds the country, AS number, network name and registered prefix to the candidate IPs, so you can see which hosting providers, VPN services or ISPs the attacks come from:
+
+```
+.\Get-IpForensics.ps1                                        # newest results\<date>\new-candidates-detail.csv
+.\Get-IpForensics.ps1 -CandidatesPath .\new-candidates.txt -ReverseDns
+```
+
+- Output next to the input: `ip-forensics.csv` (one row per IP, with the merge evidence), `forensics-by-asn.csv` and `forensics-by-country.csv`.
+- It uses Team Cymru's IP-to-ASN service through plain DNS TXT lookups: no account, no key. **Every IP you look up is sent as a DNS query through your resolver to Team Cymru.** Do not run it on addresses you do not want to leave your network.
+- Answers are cached for 30 days in `ip-forensics-cache.xml` (`-CacheDays`, `-NoCache`). IPv4 and IPv6 are supported; `-ReverseDns` also looks up the PTR name (slower).
+- The country is where an address is registered, not where the attacker is. The network name is the better clue. Many candidates in one network may justify blocking the network, but check first whether a large ISP or cloud provider is behind it.
 
 ## How the RDS export reads the IIS logs
 

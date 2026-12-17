@@ -9,3 +9,12 @@ range-suggestions.csv
 out/
 *.tmp
 never-block-users.txt
+ip-forensics.csv
+forensics-by-asn.csv
+forensics-by-country.csv
+ip-forensics-cache.xml
+DailyMerge_*.log
+collected/
+results/
+exports/
+servers.csv
