@@ -1,0 +1,10 @@
+# Local data, never commit
+never-block.txt
+ips-*.csv
+rds-*.csv
+new-candidates*.txt
+new-candidates-detail.csv
+payload-200s.csv
+range-suggestions.csv
+out/
+*.tmp
