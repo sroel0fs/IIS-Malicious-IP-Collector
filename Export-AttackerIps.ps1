@@ -3,7 +3,7 @@
     Exports the source IPs of ASP.NET WebAdmin / NemesIIS style exploit requests from IIS logs to one CSV file.
 
 .DESCRIPTION
-    Run this on every IIS server, from a scheduled task (see README.md).
+    Run this on every IIS server, from a scheduled task (see README-ip-collection.md).
     Read-only on the server except for ONE output file: ips-<COMPUTERNAME>.csv in -OutDir.
     Needs no credentials and no internet access. Private, loopback and link-local sources are never exported.
     The file is replaced on every run, so it always reflects the last -HoursBack hours.
@@ -43,8 +43,8 @@ $logFrom = (Get-Date).AddHours(-($HoursBack + 24))
 # Same payload markers as IIS-Compromise-Check.ps1
 $markers = New-Object System.Text.RegularExpressions.Regex('X-VulTriggered|NEMESIIS|X-Nemesis|WScript\.Shell|BigMul|HttpContext\.Current|ASP\.NETWebAdminFiles|aspnet_webadmin|Process\.Start|mshta', 'IgnoreCase, Compiled')
 
-# Strict address parser. [IPAddress]::TryParse accepts short forms ("5.172.194" -> 5.172.0.194) and octal
-# ("010.1.1.1" -> 8.1.1.1), so IPv4 must be four plain decimal octets. Returns $null when invalid.
+# Strict address parser. [IPAddress]::TryParse accepts short forms (a truncated address such as "10.1.1" becomes 10.1.0.1) and octal
+# (an octet with a leading zero is read as octal), so IPv4 must be four plain decimal octets. Returns $null when invalid.
 function ConvertTo-StrictIp([string]$text) {
     $ip = $null
     if ($text -match '^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$') {

@@ -55,6 +55,13 @@
     smallest CIDR range that covers them. Default 5. A range is only a suggestion and is NEVER written to
     new-candidates.txt. Ranges that contain an IP with a successful RDS login or a never-block entry are marked.
 
+.PARAMETER ExcludeUsersPath
+    Optional. One account name per line, # starts a comment (case-insensitive, same spelling as in the IIS log,
+    for example DOMAIN\user or user@domain). Default: never-block-users.txt next to this script.
+    An IP whose successful RDS logins ALL belong to listed accounts (for example an external monitoring account)
+    is never proposed as an RDS brute-force candidate, whatever its address. Exploit requests from that IP are still
+    reported. An IP with no successful login, or with a login by any other account, is not affected.
+
 .PARAMETER MaxRangeAddresses
     Skip a range suggestion when the covering range has more addresses than this. Default 8192 (a /19).
 
@@ -73,14 +80,15 @@ param(
     [ValidateRange(1, 1000000)][int]$SmallBytes = 600,
     [ValidateRange(1, 1000000)][int]$MinRdsFailures = 20,
     [ValidateRange(2, 1000000)][int]$MinRangeIps = 5,
-    [ValidateRange(2, 65536)][int]$MaxRangeAddresses = 8192
+    [ValidateRange(2, 65536)][int]$MaxRangeAddresses = 8192,
+    [string]$ExcludeUsersPath = $(if ($PSScriptRoot) { Join-Path $PSScriptRoot 'never-block-users.txt' } else { Join-Path (Get-Location).Path 'never-block-users.txt' })
 )
 
 $ErrorActionPreference = 'Stop'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 
-# Strict address parser. [IPAddress]::TryParse accepts short forms ("5.172.194" -> 5.172.0.194) and octal
-# ("010.1.1.1" -> 8.1.1.1), so IPv4 must be four plain decimal octets. Returns $null when invalid.
+# Strict address parser. [IPAddress]::TryParse accepts short forms (a truncated address such as "10.1.1" becomes 10.1.0.1) and octal
+# (an octet with a leading zero is read as octal), so IPv4 must be four plain decimal octets. Returns $null when invalid.
 function ConvertTo-StrictIp([string]$text) {
     $ip = $null
     if ($text -match '^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$') {
@@ -170,6 +178,15 @@ else {
     Write-Warning "No never-block file at $NeverBlockPath. Authorised scanners and supplier addresses are not protected."
 }
 
+# ---- excluded accounts (optional)
+$excludeUsers = @{}
+if (Test-Path -LiteralPath $ExcludeUsersPath) {
+    foreach ($raw in (Get-Content -LiteralPath $ExcludeUsersPath)) {
+        $u = ($raw -replace '#.*$', '').Trim().ToLowerInvariant()
+        if ($u) { $excludeUsers[$u] = $true }
+    }
+}
+
 # ---- reports from the servers
 $files = @(Get-ChildItem -LiteralPath $InDir -Filter 'ips-*.csv' -File)
 if ($files.Count -eq 0) { throw "No ips-*.csv files found in $InDir" }
@@ -224,8 +241,9 @@ foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'rds-*.csv' -File)) {
         $i = 0
         foreach ($c in 'web_200', 'gw_401', 'web_302', 'gw_200') { $n = 0; [void][int]::TryParse([string]$r.$c, [ref]$n); $v[$i] = $n; $i++ }
         $h = if ($r.host) { $r.host } else { $name }
-        if (-not $rds.ContainsKey($k)) { $rds[$k] = [pscustomobject]@{ Fail = 0; Ok = 0; First = $r.first_utc; Last = $r.last_utc; Hosts = @{} } }
+        if (-not $rds.ContainsKey($k)) { $rds[$k] = [pscustomobject]@{ Fail = 0; Ok = 0; First = $r.first_utc; Last = $r.last_utc; Hosts = @{}; Users = @{} } }
         $x = $rds[$k]
+        foreach ($uu in ([string]$r.users -split ';')) { $uu = $uu.Trim().ToLowerInvariant(); if ($uu) { $x.Users[$uu] = $true } }
         $x.Fail += $v[0] + $v[1]
         $x.Ok += $v[2] + $v[3]
         if ($r.first_utc -and [string]::CompareOrdinal($r.first_utc, $x.First) -lt 0) { $x.First = $r.first_utc }
@@ -237,7 +255,7 @@ foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'rds-*.csv' -File)) {
 # ---- compare
 $cand = New-Object System.Collections.Generic.List[object]
 $twoHundreds = New-Object System.Collections.Generic.List[object]
-$nPriv = 0; $nNever = 0; $nBlocked = 0; $nLow = 0; $nInvalid = 0
+$nPriv = 0; $nNever = 0; $nBlocked = 0; $nLow = 0; $nInvalid = 0; $nUserEx = 0
 foreach ($k in @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique)) {
     $ipo = ConvertTo-StrictIp $k
     if ($null -eq $ipo) { $nInvalid++; continue }
@@ -251,6 +269,8 @@ foreach ($k in @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique)) {
     $rOk = if ($x) { $x.Ok } else { 0 }
     $isExploit = ($e.Hits -ge $MinHits)
     $isRds = ($rFail -ge $MinRdsFailures)
+    # every successful login from this IP belongs to an excluded account (e.g. external monitoring)
+    if ($isRds -and $x -and $x.Users.Count -gt 0 -and @($x.Users.Keys | Where-Object { -not $excludeUsers.ContainsKey($_) }).Count -eq 0) { $isRds = $false; $nUserEx++ }
     $hostsAll = @{}
     foreach ($hk in $e.Hosts.Keys) { $hostsAll[$hk] = $true }
     if ($x) { foreach ($hk in $x.Hosts.Keys) { $hostsAll[$hk] = $true } }
@@ -345,7 +365,7 @@ $d200 = @('ip,hosts,ok200,sizes200,assessment,on_blocklist,first_utc,last_utc') 
 [System.IO.File]::WriteAllLines($csv200, [string[]]$d200, $utf8)
 
 Write-Host ("Reports read: {0}" -f ($reporters -join ', '))
-Write-Host ("IPs reported: {0}   private skipped: {1}   never-block: {2}   already blocked: {3}   below MinHits: {4}   invalid: {5}" -f @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique).Count, $nPriv, $nNever, $nBlocked, $nLow, $nInvalid)
+Write-Host ("IPs reported: {0}   private skipped: {1}   never-block: {2}   already blocked: {3}   below MinHits: {4}   excluded accounts: {6}   invalid: {5}" -f @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique).Count, $nPriv, $nNever, $nBlocked, $nLow, $nInvalid, $nUserEx)
 if ($sorted.Count -eq 0) {
     Write-Host 'No new IPs.'
 }

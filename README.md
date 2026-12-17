@@ -70,6 +70,22 @@ Format: one IP or CIDR range per line, `#` starts a comment. IPv4 must be four p
 - A suggested range that contains a never-block address is marked `CHECK before blocking`.
 - `never-block.txt` is not part of this repository because it holds your own addresses. Create it next to the merge script. It is listed in `.gitignore` so it cannot be committed by accident.
 
+### Excluding accounts: `never-block-users.txt`
+
+Some accounts log in from many changing addresses, for example an external monitoring account. Listing every address is fragile, so the merge can also exclude by account name. Create `never-block-users.txt` next to the merge script (or pass `-ExcludeUsersPath`):
+
+```
+# One account per line, same spelling as in the IIS log, # starts a comment
+svc-monitor@example.com    # external monitoring
+CONTOSO\svc-monitor
+```
+
+- An IP is skipped as an RDS brute-force candidate when it has successful logins and **all** of them belong to listed accounts. Names are compared without case.
+- An IP with no successful login, or with a successful login by any other account, is not affected. A listed account therefore cannot hide an attacker who also guessed a real user.
+- Exploit requests (`reason = exploit`) from such an IP are still reported.
+- The console summary shows `excluded accounts: n`. The file is optional and, like `never-block.txt`, is in `.gitignore`.
+- Account names come from the `users` column of `rds-<host>.csv`, which holds up to five accounts per IP and only for accepted logins.
+
 ## Reading the output
 
 Review in this order.
@@ -119,6 +135,7 @@ Review in this order.
 | Merge-AttackerIps | `-InDir` | required | Folder with the CSVs |
 | | `-BlockListPath` / `-BlockListUrl` | one is required | Local copy or raw URL of the block list |
 | | `-NeverBlockPath` | `never-block.txt` next to the script | Exclusion file |
+| | `-ExcludeUsersPath` | `never-block-users.txt` next to the script | Accounts whose logins mark an IP as known-good (optional) |
 | | `-OutDir` | current folder | Where the four result files go |
 | | `-MinHits` | 1 | Minimum exploit requests per IP |
 | | `-MinRdsFailures` | 20 | Minimum rejected RDS logins per IP |
