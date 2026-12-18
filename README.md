@@ -12,12 +12,13 @@
 
 </div>
 
-Four PowerShell scripts read the IIS logs of your web servers, find the sources of exploit attempts and **RD Web / RD Gateway brute force**, compare them with your block list and produce a short list for a human to review. No agent, no service, no database, no internet access needed on the servers.
+Five PowerShell scripts read the IIS logs, the HTTP.sys error logs and the event log of your web servers, find the sources of exploit attempts and **RD Web / RD Gateway brute force**, compare them with your block list and produce a short list for a human to review. No agent, no service, no database, no internet access needed on the servers.
 
 ## ✨ Features
 
 - **Exploit hunting.** Finds requests that match ASP.NET WebAdmin and NemesIIS style payloads, and tells you whether any of them got an HTTP 200 (a block list does not undo an execution).
 - **RDS brute-force detection.** Counts rejected logins on RD Web Access and RD Gateway per source IP, and separates real users (a few failed attempts) from attackers (dozens to hundreds).
+- **HTTP.sys errors and crashes.** HTTP.sys rejects malformed and oversized requests *before* IIS sees them, so those attacks are missing from the IIS logs. The HTTPERR export counts them per source IP, and also lists unexpected reboots, bugchecks and `w3wp.exe` crashes so you can line them up with an attack.
 - **Merge across servers.** One list for all servers, minus what is already on your block list (single IPs and CIDR ranges) and minus known-good addresses.
 - **Known-good protection.** `never-block.txt` (addresses) and `never-block-users.txt` (accounts, for example an external monitoring account) keep your own, partners' and monitoring traffic out of the list.
 - **Range suggestions.** When many candidates sit in one network block, it proposes the smallest covering CIDR range and warns when that range would also hit a known-good address.
@@ -41,6 +42,7 @@ flowchart LR
 |---|---|---|
 | `Export-AttackerIps.ps1` | every IIS server | Finds exploit-style requests. Writes `ips-<host>.csv` |
 | `Export-RdsIisBruteforce.ps1` | every RD Web Access / RD Gateway server | Finds RDS login attempts. Writes `rds-<host>.csv` |
+| `Export-HttpSysAndCrashes.ps1` | every IIS server (elevated) | Reads the HTTPERR logs and the System / Application event logs. Writes `httperr-<host>.csv` and `events-<host>.csv` |
 | `Merge-AttackerIps.ps1` | an admin workstation | Merges all CSVs, removes known-good and already-blocked IPs, writes the review files |
 | `Get-IpForensics.ps1` | an admin workstation, after the merge | Country, AS number and network name of the candidates (optional) |
 
@@ -83,11 +85,12 @@ Review before adding. Nothing was changed in the block list.
 
 **2. Copy the scripts** to the servers, for example `C:\Scripts\`. The RDS export is only needed on servers that run RD Web Access or RD Gateway.
 
-**3. Test by hand** in an elevated PowerShell:
+**3. Test by hand** in an elevated PowerShell (the HTTPERR folder and the System event log need administrator rights):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Export-AttackerIps.ps1 -OutDir \\fileserver\ioc
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Export-RdsIisBruteforce.ps1 -OutDir \\fileserver\ioc
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Export-HttpSysAndCrashes.ps1 -OutDir \\fileserver\ioc
 ```
 
 **4. Schedule** from an elevated prompt (daily, as SYSTEM):
@@ -95,6 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Scripts\Export-RdsIisBrut
 ```
 schtasks /Create /TN "IIS-Attacker-IP-Export" /SC DAILY /ST 06:30 /RU SYSTEM /RL HIGHEST /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\Scripts\Export-AttackerIps.ps1\" -OutDir \"\\fileserver\ioc\""
 schtasks /Create /TN "RDS-Bruteforce-Export" /SC DAILY /ST 06:35 /RU SYSTEM /RL HIGHEST /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\Scripts\Export-RdsIisBruteforce.ps1\" -OutDir \"\\fileserver\ioc\""
+schtasks /Create /TN "HttpSys-Errors-Export" /SC DAILY /ST 06:40 /RU SYSTEM /RL HIGHEST /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\Scripts\Export-HttpSysAndCrashes.ps1\" -OutDir \"\\fileserver\ioc\""
 ```
 
 **5. Run the merge** on the workstation. The block list can be a raw URL of your own repository:
@@ -170,6 +174,12 @@ Review in this order.
 
 **3. `range-suggestions.csv`**: when at least `-MinRangeIps` (default 5) candidates sit inside one /16, the smallest CIDR range that covers them is proposed, unless it exceeds `-MaxRangeAddresses` (default 8192, a /19). Ranges are suggestions only and never written to `new-candidates.txt`. A range with `successful_login_ips_inside` or `never_block_overlap` above 0 would also block an address that logged in successfully or that is on your exclusion list.
 
+**4. `server-events.csv`** and the `httperr` candidates:
+
+- `reason = httperr`: at least `-MinHttpErrEvents` (default 20) HTTPERR lines from the IP that are not harmless. Idle keep-alive timeouts, dropped or reset connections and stopped app pools do not count. Malformed requests (`BadRequest`, `Verb`, `URL`, `Header`, `FieldLength`), `Timer_HeaderWait` and `Timer_MinBytesPerSecond` (slow-connection attacks) do.
+- `httperr_bad` in `new-candidates-detail.csv` holds the count. The `reasons` column of `httperr-<host>.csv` shows which reasons, if you want to look at the source file.
+- `server-events.csv` combines the `events-<host>.csv` files: `unexpected-reboot` (Kernel-Power 41), `unexpected-shutdown` (6008), `bugcheck` (1001), `w3wp-crash` and, for context, `planned-restart` (1074). The merge lists the unexpected ones in the console. Compare their time with the `first_utc` / `last_utc` of the `httperr` candidates.
+
 **Skipped before the comparison:** private addresses, `never-block.txt` entries and anything already covered by the block list. The console summary counts each group.
 
 ## 🌍 Where do the candidates come from: `Get-IpForensics.ps1`
@@ -185,6 +195,19 @@ Adds the country, AS number, network name and registered prefix to the candidate
 - Uses Team Cymru's IP-to-ASN service through plain DNS TXT lookups: no account, no key. **Every IP you look up is sent as a DNS query through your resolver to Team Cymru.** Do not run it on addresses you do not want to leave your network.
 - Answers are cached for 30 days in `ip-forensics-cache.xml` (`-CacheDays`, `-NoCache`). IPv4 and IPv6 are supported; `-ReverseDns` also looks up the PTR name (slower).
 - The country is where an address is registered, not where the attacker is. The network name is the better clue. Many candidates in one network may justify blocking the network, but check first whether a large ISP or cloud provider is behind it.
+
+## 🧯 What the HTTP.sys export reads
+
+HTTP.sys is the kernel driver in front of IIS. It answers broken requests itself and logs them to `%SystemRoot%\System32\LogFiles\HTTPERR`, so they never appear in the IIS logs. For a one-off review of a period:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-HttpSysAndCrashes.ps1 -OutDir C:\Temp -Since 2026-12-09
+```
+
+- `-Since` takes a date in the server's local time and overrides `-HoursBack` (default 168). `-NoEvents` skips the event log part.
+- HTTPERR timestamps are local server time. The CSVs convert them to UTC.
+- HTTPERR has no user names and no request bodies. A URL is not exported.
+- Event log retention differs per server: if the System log has rolled over, older events are gone.
 
 ## 🧪 How the RDS export reads the IIS logs
 
@@ -209,6 +232,9 @@ Adds the country, AS number, network name and registered prefix to the candidate
 | Export-RdsIisBruteforce | `-OutDir`, `-LogDir` | as above | Output folder for `rds-<host>.csv`, IIS log root |
 | | `-HoursBack` | 168 | Window, 1 to 8760 |
 | | `-MinRequests` | 1 | Only export IPs with at least this many matching requests |
+| Export-HttpSysAndCrashes | `-OutDir`, `-LogDir` | `out` next to the script, `<windir>\System32\LogFiles\HTTPERR` | Output folder, HTTPERR folder |
+| | `-Since` / `-HoursBack` | none / 168 | Start of the window (server local time), or hours back |
+| | `-NoEvents` | off | Skip reboots, bugchecks and w3wp crashes |
 | Merge-AttackerIps | `-InDir` | required | Folder with the CSVs |
 | | `-BlockListPath` / `-BlockListUrl` | one is required | Local copy or raw URL of the block list |
 | | `-NeverBlockPath` | `never-block.txt` next to the script | Exclusion file |
@@ -216,6 +242,7 @@ Adds the country, AS number, network name and registered prefix to the candidate
 | | `-OutDir` | current folder | Where the result files go |
 | | `-MinHits` | 1 | Minimum exploit requests per IP |
 | | `-MinRdsFailures` | 20 | Minimum rejected RDS logins per IP |
+| | `-MinHttpErrEvents` | 20 | Minimum not-harmless HTTPERR lines per IP |
 | | `-MinRangeIps` | 5 | Candidates per /16 before a range is suggested |
 | | `-MaxRangeAddresses` | 8192 | Largest range that is suggested |
 | | `-SmallBytes` | 600 | A 200 smaller than this is flagged `SMALL body` |
@@ -239,6 +266,7 @@ Adds the country, AS number, network name and registered prefix to the candidate
 | Merge stops with "block list has no valid entries" | Wrong URL or failed download | Check the URL or proxy, or use `-BlockListPath` |
 | Merge warns about missing `ok200` columns | Older export script on that server | Replace the script there |
 | Merge warns a block list line cannot be parsed | Typo, for example a truncated address | Fix that line in the block list |
+| Export-HttpSysAndCrashes: "HTTPERR folder not found" | HTTP.sys error logging is off or not elevated | Run elevated, or pass `-LogDir` |
 | Merge warns "No never-block file" | The file is not next to the script | Create it there or pass `-NeverBlockPath` |
 | A known-good IP still shows as a candidate | It is not in `never-block.txt`, or the line is malformed | Add it, and check the merge output for a parse warning |
 | Forensics: "first lookups all failed" | DNS to `cymru.com` is blocked | Allow DNS resolution for `*.cymru.com` from the workstation |
@@ -247,6 +275,7 @@ Adds the country, AS number, network name and registered prefix to the candidate
 
 ## ⚠️ Limits
 
+- The exploit and RDS exports only see what the IIS logs hold; HTTP.sys rejections are covered by the HTTPERR export. A reboot or bugcheck is a lead, not proof of an attack.
 - The scripts only see what the IIS logs hold. Behind a load balancer or proxy, `c-ip` may be the proxy: check that the logs show real client addresses before trusting the output.
 - The exploit markers match ASP.NET WebAdmin and NemesIIS patterns. A new variant needs a new marker. The export also matches the `nemesiis` user agent, so a high hit count means scanner activity, not necessarily exploit attempts.
 - The 600-byte size rule is a heuristic. Treat a flag as a lead and a page-sized result as likely, not proven.

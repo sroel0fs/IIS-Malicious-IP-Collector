@@ -62,6 +62,12 @@
     is never proposed as an RDS brute-force candidate, whatever its address. Exploit requests from that IP are still
     reported. An IP with no successful login, or with a login by any other account, is not affected.
 
+.PARAMETER MinHttpErrEvents
+    HTTP.sys errors: an IP becomes a candidate when the httperr-*.csv files (written by Export-HttpSysAndCrashes.ps1)
+    hold at least this many HTTPERR lines for it that are not harmless (the 'bad' column: malformed requests, bad
+    verbs, oversized headers, slow-connection timers; idle keep-alive timeouts are not counted). Default 20.
+    The events-*.csv files (unexpected reboots, bugchecks, w3wp crashes) are combined into server-events.csv.
+
 .PARAMETER MaxRangeAddresses
     Skip a range suggestion when the covering range has more addresses than this. Default 8192 (a /19).
 
@@ -78,6 +84,7 @@ param(
     [ValidateRange(1, 1000000)][int]$MinHits = 1,
     [ValidateRange(1, 8760)][int]$StaleHours = 36,
     [ValidateRange(1, 1000000)][int]$SmallBytes = 600,
+    [ValidateRange(1, 1000000)][int]$MinHttpErrEvents = 20,
     [ValidateRange(1, 1000000)][int]$MinRdsFailures = 20,
     [ValidateRange(2, 1000000)][int]$MinRangeIps = 5,
     [ValidateRange(2, 65536)][int]$MaxRangeAddresses = 8192,
@@ -252,11 +259,45 @@ foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'rds-*.csv' -File)) {
     }
 }
 
+# ---- HTTP.sys error reports (optional): httperr-<host>.csv
+$he = @{}
+foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'httperr-*.csv' -File)) {
+    $age = [int]((Get-Date) - $f.LastWriteTime).TotalHours
+    $name = $f.BaseName -replace '^httperr-', ''
+    $reporters += ('{0} HTTPERR ({1}h old)' -f $name, $age)
+    if ($age -gt $StaleHours) { Write-Warning ("{0} has not written its HTTPERR file for {1} hours: is the scheduled task still running?" -f $name, $age) }
+    $rows = @(Import-Csv -LiteralPath $f.FullName)
+    if ($rows.Count -gt 0) {
+        $cols = $rows[0].PSObject.Properties.Name
+        if (@('ip', 'events', 'bad') | Where-Object { $cols -notcontains $_ }) { Write-Warning "$($f.Name): expected HTTPERR columns missing, skipped"; continue }
+    }
+    foreach ($r in $rows) {
+        if (-not $r.ip) { continue }
+        $k = $r.ip.Trim()
+        $bad = 0; [void][int]::TryParse([string]$r.bad, [ref]$bad)
+        $h = if ($r.host) { $r.host } else { $name }
+        if (-not $he.ContainsKey($k)) { $he[$k] = [pscustomobject]@{ Bad = 0; First = $r.first_utc; Last = $r.last_utc; Hosts = @{} } }
+        $x = $he[$k]
+        $x.Bad += $bad
+        if ($r.first_utc -and [string]::CompareOrdinal($r.first_utc, $x.First) -lt 0) { $x.First = $r.first_utc }
+        if ($r.last_utc -and [string]::CompareOrdinal($r.last_utc, $x.Last) -gt 0) { $x.Last = $r.last_utc }
+        $x.Hosts[$h] = $true
+    }
+}
+
+# ---- reboots, bugchecks, worker crashes (optional): events-<host>.csv -> server-events.csv
+$evRows = New-Object System.Collections.Generic.List[object]
+foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'events-*.csv' -File)) {
+    $age = [int]((Get-Date) - $f.LastWriteTime).TotalHours
+    if ($age -gt $StaleHours) { Write-Warning ("{0} has not been updated for {1} hours: is the HTTP.sys export task still running?" -f $f.Name, $age) }
+    foreach ($r in @(Import-Csv -LiteralPath $f.FullName)) { if ($r.time_utc) { $evRows.Add($r) } }
+}
+
 # ---- compare
 $cand = New-Object System.Collections.Generic.List[object]
 $twoHundreds = New-Object System.Collections.Generic.List[object]
 $nPriv = 0; $nNever = 0; $nBlocked = 0; $nLow = 0; $nInvalid = 0; $nUserEx = 0
-foreach ($k in @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique)) {
+foreach ($k in @(@($agg.Keys) + @($rds.Keys) + @($he.Keys) | Select-Object -Unique)) {
     $ipo = ConvertTo-StrictIp $k
     if ($null -eq $ipo) { $nInvalid++; continue }
     if ($ipo.IsIPv4MappedToIPv6) { $ipo = $ipo.MapToIPv4() }
@@ -269,11 +310,15 @@ foreach ($k in @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique)) {
     $rOk = if ($x) { $x.Ok } else { 0 }
     $isExploit = ($e.Hits -ge $MinHits)
     $isRds = ($rFail -ge $MinRdsFailures)
+    $hx = $he[$k]
+    $hBad = if ($hx) { $hx.Bad } else { 0 }
+    $isHttp = ($hBad -ge $MinHttpErrEvents)
     # every successful login from this IP belongs to an excluded account (e.g. external monitoring)
     if ($isRds -and $x -and $x.Users.Count -gt 0 -and @($x.Users.Keys | Where-Object { -not $excludeUsers.ContainsKey($_) }).Count -eq 0) { $isRds = $false; $nUserEx++ }
     $hostsAll = @{}
     foreach ($hk in $e.Hosts.Keys) { $hostsAll[$hk] = $true }
     if ($x) { foreach ($hk in $x.Hosts.Keys) { $hostsAll[$hk] = $true } }
+    if ($hx) { foreach ($hk in $hx.Hosts.Keys) { $hostsAll[$hk] = $true } }
     $first = $e.First; $last = $e.Last
     if ($x) {
         if (-not $first -or ($x.First -and [string]::CompareOrdinal($x.First, $first) -lt 0)) { $first = $x.First }
@@ -296,13 +341,17 @@ foreach ($k in @(@($agg.Keys) + @($rds.Keys) | Select-Object -Unique)) {
     }
     if ($isNever) { $nNever++; continue }
     if ($isBlocked) { $nBlocked++; continue }
-    if (-not $isExploit -and -not $isRds) { $nLow++; continue }
-    $reason = if ($isExploit -and $isRds) { 'exploit+rds-bruteforce' } elseif ($isRds) { 'rds-bruteforce' } else { 'exploit' }
+    if (-not $isExploit -and -not $isRds -and -not $isHttp) { $nLow++; continue }
+    $reason = (@(if ($isExploit) { 'exploit' }; if ($isRds) { 'rds-bruteforce' }; if ($isHttp) { 'httperr' }) -join '+')
+    if ($hx) {
+        if (-not $first -or ($hx.First -and [string]::CompareOrdinal($hx.First, $first) -lt 0)) { $first = $hx.First }
+        if (-not $last -or ($hx.Last -and [string]::CompareOrdinal($hx.Last, $last) -gt 0)) { $last = $hx.Last }
+    }
     $cand.Add([pscustomobject]@{
             Ip = $ipo.ToString(); SortKey = (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
             Hits = $e.Hits; Hosts = (($hostsAll.Keys | Sort-Object) -join ' '); First = $first; Last = $last
             Statuses = (($e.St.Keys | Sort-Object) -join '|')
-            Reason = $reason; RdsFail = $rFail; RdsOk = $rOk
+            Reason = $reason; RdsFail = $rFail; RdsOk = $rOk; HttpBad = $hBad
         })
 }
 $sorted = @($cand | Sort-Object SortKey)
@@ -354,11 +403,15 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $txt = Join-Path $OutDir 'new-candidates.txt'
 $csv = Join-Path $OutDir 'new-candidates-detail.csv'
 [System.IO.File]::WriteAllLines($txt, [string[]]@($sorted | ForEach-Object { $_.Ip }), $utf8)
-$detail = @('ip,total_hits,hosts,first_utc,last_utc,statuses,reason,rds_failed,rds_success') + @($sorted | ForEach-Object { '{0},{1},{2},{3},{4},{5},{6},{7},{8}' -f $_.Ip, $_.Hits, $_.Hosts, $_.First, $_.Last, $_.Statuses, $_.Reason, $_.RdsFail, $_.RdsOk })
+$detail = @('ip,total_hits,hosts,first_utc,last_utc,statuses,reason,rds_failed,rds_success,httperr_bad') + @($sorted | ForEach-Object { '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9}' -f $_.Ip, $_.Hits, $_.Hosts, $_.First, $_.Last, $_.Statuses, $_.Reason, $_.RdsFail, $_.RdsOk, $_.HttpBad })
 [System.IO.File]::WriteAllLines($csv, [string[]]$detail, $utf8)
 $csvRange = Join-Path $OutDir 'range-suggestions.csv'
 $dRange = @('cidr,candidate_ips,addresses_in_range,rds_failed,exploit_hits,successful_login_ips_inside,examples,never_block_overlap') + @($ranges | ForEach-Object { '{0},{1},{2},{3},{4},{5},{6},{7}' -f $_.Cidr, $_.Ips, $_.Size, $_.RdsFail, $_.Hits, $_.Success, $_.Examples, $_.Never })
 [System.IO.File]::WriteAllLines($csvRange, [string[]]$dRange, $utf8)
+$csvEv = Join-Path $OutDir 'server-events.csv'
+$evSorted = @($evRows | Sort-Object time_utc)
+$dEv = @('time_utc,kind,event_id,provider,detail,host') + @($evSorted | ForEach-Object { '{0},{1},{2},{3},"{4}",{5}' -f $_.time_utc, $_.kind, $_.event_id, $_.provider, ([string]$_.detail -replace '"', "'"), $_.host })
+[System.IO.File]::WriteAllLines($csvEv, [string[]]$dEv, $utf8)
 $sorted200 = @($twoHundreds | Sort-Object @{ Expression = { if ($_.Assess -like 'page-sized*') { 1 } else { 0 } } }, SortKey)
 $csv200 = Join-Path $OutDir 'payload-200s.csv'
 $d200 = @('ip,hosts,ok200,sizes200,assessment,on_blocklist,first_utc,last_utc') + @($sorted200 | ForEach-Object { '{0},{1},{2},{3},"{4}",{5},{6},{7}' -f $_.Ip, $_.Hosts, $_.Ok, $_.Sizes, $_.Assess, $_.List, $_.First, $_.Last })
@@ -371,13 +424,25 @@ if ($sorted.Count -eq 0) {
 }
 else {
     Write-Host ("New candidates: {0}" -f $sorted.Count)
-    $sorted | Select-Object -First 50 | ForEach-Object { Write-Host ("   {0,-40} hits {1,-5} rds-failed {4,-5} hosts {2}  statuses {3} [{5}]" -f $_.Ip, $_.Hits, $_.Hosts, $_.Statuses, $_.RdsFail, $_.Reason) }
+    $sorted | Select-Object -First 50 | ForEach-Object { Write-Host ("   {0,-40} hits {1,-5} rds-failed {4,-5} httperr-bad {6,-5} hosts {2}  statuses {3} [{5}]" -f $_.Ip, $_.Hits, $_.Hosts, $_.Statuses, $_.RdsFail, $_.Reason, $_.HttpBad) }
     if ($sorted.Count -gt 50) { Write-Host ("   ... and {0} more in the files" -f ($sorted.Count - 50)) }
 }
 if ($ranges.Count -gt 0) {
     Write-Host ''
     Write-Host ("Range suggestions ({0}): {1} or more candidates inside one /16. Details: {2}" -f $ranges.Count, $MinRangeIps, $csvRange)
     $ranges | Select-Object -First 15 | ForEach-Object { Write-Host ("   {0,-20} {1,3} candidate IPs, {2,7} addresses, rds-failed {3,-6} successful logins inside: {4}{5}" -f $_.Cidr, $_.Ips, $_.Size, $_.RdsFail, $_.Success, $(if ($_.Success -gt 0 -or $_.Never -gt 0) { '   <- CHECK before blocking' } else { '' })) }
+}
+Write-Host ''
+$evBad = @($evSorted | Where-Object { $_.kind -in 'unexpected-reboot', 'unexpected-shutdown', 'bugcheck', 'w3wp-crash' })
+if ($evSorted.Count -eq 0 -and @(Get-ChildItem -LiteralPath $InDir -Filter 'events-*.csv' -File).Count -eq 0) {
+    Write-Host 'Reboots and bugchecks: no events-*.csv files (run Export-HttpSysAndCrashes.ps1 on the servers).'
+}
+elseif ($evBad.Count -eq 0) {
+    Write-Host ("Reboots and bugchecks: none unexpected ({0} event(s) in total). Details: {1}" -f $evSorted.Count, $csvEv)
+}
+else {
+    Write-Host ("Reboots and bugchecks: {0} unexpected event(s). Details: {1}" -f $evBad.Count, $csvEv)
+    $evBad | Select-Object -First 30 | ForEach-Object { Write-Host ("   {0}  {1,-20} {2}" -f $_.time_utc, $_.kind, $_.host) }
 }
 Write-Host ''
 if ($sorted200.Count -eq 0) {
