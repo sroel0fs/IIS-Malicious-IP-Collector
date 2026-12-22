@@ -68,6 +68,11 @@
     verbs, oversized headers, slow-connection timers; idle keep-alive timeouts are not counted). Default 20.
     The events-*.csv files (unexpected reboots, bugchecks, w3wp crashes) are combined into server-events.csv.
 
+.PARAMETER HttpErrCandidates
+    By default HTTPERR data does NOT create candidates: HTTPERR also holds legitimate clients. IPs at or above
+    -MinHttpErrEvents are written to httperr-review.csv for a manual look instead. With this switch they become
+    candidates (reason httperr) like the other sources.
+
 .PARAMETER MaxRangeAddresses
     Skip a range suggestion when the covering range has more addresses than this. Default 8192 (a /19).
 
@@ -85,6 +90,7 @@ param(
     [ValidateRange(1, 8760)][int]$StaleHours = 36,
     [ValidateRange(1, 1000000)][int]$SmallBytes = 600,
     [ValidateRange(1, 1000000)][int]$MinHttpErrEvents = 20,
+    [switch]$HttpErrCandidates,
     [ValidateRange(1, 1000000)][int]$MinRdsFailures = 20,
     [ValidateRange(2, 1000000)][int]$MinRangeIps = 5,
     [ValidateRange(2, 65536)][int]$MaxRangeAddresses = 8192,
@@ -296,6 +302,7 @@ foreach ($f in @(Get-ChildItem -LiteralPath $InDir -Filter 'events-*.csv' -File)
 # ---- compare
 $cand = New-Object System.Collections.Generic.List[object]
 $twoHundreds = New-Object System.Collections.Generic.List[object]
+$httpReview = New-Object System.Collections.Generic.List[object]
 $nPriv = 0; $nNever = 0; $nBlocked = 0; $nLow = 0; $nInvalid = 0; $nUserEx = 0
 foreach ($k in @(@($agg.Keys) + @($rds.Keys) + @($he.Keys) | Select-Object -Unique)) {
     $ipo = ConvertTo-StrictIp $k
@@ -341,6 +348,7 @@ foreach ($k in @(@($agg.Keys) + @($rds.Keys) + @($he.Keys) | Select-Object -Uniq
     }
     if ($isNever) { $nNever++; continue }
     if ($isBlocked) { $nBlocked++; continue }
+    if ($isHttp -and -not $HttpErrCandidates) { $httpReview.Add([pscustomobject]@{ Ip = $ipo.ToString(); SortKey = (($bytes | ForEach-Object { $_.ToString('x2') }) -join ''); Bad = $hBad; Hosts = (($hx.Hosts.Keys | Sort-Object) -join ' '); First = $hx.First; Last = $hx.Last }); $isHttp = $false }
     if (-not $isExploit -and -not $isRds -and -not $isHttp) { $nLow++; continue }
     $reason = (@(if ($isExploit) { 'exploit' }; if ($isRds) { 'rds-bruteforce' }; if ($isHttp) { 'httperr' }) -join '+')
     if ($hx) {
@@ -408,6 +416,11 @@ $detail = @('ip,total_hits,hosts,first_utc,last_utc,statuses,reason,rds_failed,r
 $csvRange = Join-Path $OutDir 'range-suggestions.csv'
 $dRange = @('cidr,candidate_ips,addresses_in_range,rds_failed,exploit_hits,successful_login_ips_inside,examples,never_block_overlap') + @($ranges | ForEach-Object { '{0},{1},{2},{3},{4},{5},{6},{7}' -f $_.Cidr, $_.Ips, $_.Size, $_.RdsFail, $_.Hits, $_.Success, $_.Examples, $_.Never })
 [System.IO.File]::WriteAllLines($csvRange, [string[]]$dRange, $utf8)
+$csvHttp = Join-Path $OutDir 'httperr-review.csv'
+$httpSorted = @($httpReview | Sort-Object @{ Expression = { $_.Bad }; Descending = $true })
+if ($he.Count -gt 0) {
+    [System.IO.File]::WriteAllLines($csvHttp, [string[]](@('ip,httperr_bad,hosts,first_utc,last_utc') + @($httpSorted | ForEach-Object { '{0},{1},{2},{3},{4}' -f $_.Ip, $_.Bad, $_.Hosts, $_.First, $_.Last })), $utf8)
+}
 $csvEv = Join-Path $OutDir 'server-events.csv'
 $evSorted = @($evRows | Sort-Object time_utc)
 $dEv = @('time_utc,kind,event_id,provider,detail,host') + @($evSorted | ForEach-Object { '{0},{1},{2},{3},"{4}",{5}' -f $_.time_utc, $_.kind, $_.event_id, $_.provider, ([string]$_.detail -replace '"', "'"), $_.host })
@@ -431,6 +444,10 @@ if ($ranges.Count -gt 0) {
     Write-Host ''
     Write-Host ("Range suggestions ({0}): {1} or more candidates inside one /16. Details: {2}" -f $ranges.Count, $MinRangeIps, $csvRange)
     $ranges | Select-Object -First 15 | ForEach-Object { Write-Host ("   {0,-20} {1,3} candidate IPs, {2,7} addresses, rds-failed {3,-6} successful logins inside: {4}{5}" -f $_.Cidr, $_.Ips, $_.Size, $_.RdsFail, $_.Success, $(if ($_.Success -gt 0 -or $_.Never -gt 0) { '   <- CHECK before blocking' } else { '' })) }
+}
+if ($he.Count -gt 0 -and -not $HttpErrCandidates) {
+    Write-Host ''
+    Write-Host ('HTTPERR: {0} IP(s) with {1}+ not-harmless lines, NOT added to the candidates (use -HttpErrCandidates to do that). Review: {2}' -f $httpSorted.Count, $MinHttpErrEvents, $csvHttp)
 }
 Write-Host ''
 $evBad = @($evSorted | Where-Object { $_.kind -in 'unexpected-reboot', 'unexpected-shutdown', 'bugcheck', 'w3wp-crash' })

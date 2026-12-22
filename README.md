@@ -174,10 +174,10 @@ Review in this order.
 
 **3. `range-suggestions.csv`**: when at least `-MinRangeIps` (default 5) candidates sit inside one /16, the smallest CIDR range that covers them is proposed, unless it exceeds `-MaxRangeAddresses` (default 8192, a /19). Ranges are suggestions only and never written to `new-candidates.txt`. A range with `successful_login_ips_inside` or `never_block_overlap` above 0 would also block an address that logged in successfully or that is on your exclusion list.
 
-**4. `server-events.csv`** and the `httperr` candidates:
+**4. `server-events.csv`** and `httperr-review.csv`:
 
-- `reason = httperr`: at least `-MinHttpErrEvents` (default 20) HTTPERR lines from the IP that are not harmless. Idle keep-alive timeouts, dropped or reset connections and stopped app pools do not count. Malformed requests (`BadRequest`, `Verb`, `URL`, `Header`, `FieldLength`), `Timer_HeaderWait` and `Timer_MinBytesPerSecond` (slow-connection attacks) do.
-- `httperr_bad` in `new-candidates-detail.csv` holds the count. The `reasons` column of `httperr-<host>.csv` shows which reasons, if you want to look at the source file.
+- HTTPERR is **review only** by default: IPs with at least `-MinHttpErrEvents` (default 20) not-harmless HTTPERR lines go to `httperr-review.csv`, not to the candidates, because legitimate clients also produce them. Add `-HttpErrCandidates` to make them candidates (`reason = httperr`). Idle keep-alive timeouts, dropped or reset connections and stopped app pools do not count. Malformed requests (`BadRequest`, `Verb`, `URL`, `Header`, `FieldLength`), `Timer_HeaderWait` and `Timer_MinBytesPerSecond` (slow-connection attacks) do.
+- With `-HttpErrCandidates`, `httperr_bad` in `new-candidates-detail.csv` holds the count. The `reasons` column of `httperr-<host>.csv` shows which reasons, if you want to look at the source file.
 - `server-events.csv` combines the `events-<host>.csv` files: `unexpected-reboot` (Kernel-Power 41), `unexpected-shutdown` (6008), `bugcheck` (1001), `w3wp-crash` and, for context, `planned-restart` (1074). The merge lists the unexpected ones in the console. Compare their time with the `first_utc` / `last_utc` of the `httperr` candidates.
 
 **Skipped before the comparison:** private addresses, `never-block.txt` entries and anything already covered by the block list. The console summary counts each group.
@@ -242,7 +242,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Export-HttpSysAndCrashes.p
 | | `-OutDir` | current folder | Where the result files go |
 | | `-MinHits` | 1 | Minimum exploit requests per IP |
 | | `-MinRdsFailures` | 20 | Minimum rejected RDS logins per IP |
-| | `-MinHttpErrEvents` | 20 | Minimum not-harmless HTTPERR lines per IP |
+| | `-MinHttpErrEvents` | 20 | Minimum not-harmless HTTPERR lines per IP for `httperr-review.csv` |
+| | `-HttpErrCandidates` | off | Let HTTPERR IPs become candidates instead of review-only |
 | | `-MinRangeIps` | 5 | Candidates per /16 before a range is suggested |
 | | `-MaxRangeAddresses` | 8192 | Largest range that is suggested |
 | | `-SmallBytes` | 600 | A 200 smaller than this is flagged `SMALL body` |
